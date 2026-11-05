@@ -119,6 +119,31 @@ def _clean(v):
 
 
 # ----------------------------------------------------------------------------
+# price / figure cleaner
+# Every printed price must be ONE exact figure — never "Approximately $2", a
+# range, or qualifier text (which also overflowed the small price boxes and the
+# page-3 Cadbury circle). Researched price fields run through this before render.
+# ----------------------------------------------------------------------------
+_APPROX = re.compile(
+    r'\b(approximately|approximate|approx|roughly|around|about|circa|estimated|estimate|est|nearly|almost)\b\.?|[~≈]',
+    re.IGNORECASE)
+_MONEY = re.compile(r'\$\s?\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s?c\b|\d[\d,]*(?:\.\d+)?%')
+
+
+def clean_price(value):
+    """Return the single exact money/percent figure in `value`, with any
+    approximate wording stripped (e.g. "Approximately $1.30" -> "$1.30",
+    "around 90c" -> "90c"). Raises ValueError when there isn't exactly one
+    figure, or a range is present ("$1.20-$1.50"), so a bad or ambiguous price
+    is never printed."""
+    text = _APPROX.sub(' ', str(value))
+    found = _MONEY.findall(text)
+    if len(found) != 1 or re.search(r'\d\s?(?:-|–|—|to)\s?\$?\d', text):
+        raise ValueError(f'Not a single exact value: {value!r}')
+    return found[0].replace(' ', '')
+
+
+# ----------------------------------------------------------------------------
 # Claude research (keyed to the DATE OF PASSING)
 # ----------------------------------------------------------------------------
 def _prompt(month_name, day, year):
@@ -185,6 +210,7 @@ RULES:
 - Remembered: the three people MUST have DIED on {month_name} {day} (verify). Dignified, recognisable.
 - If a value is genuinely unknown, write a SHORT placeholder (max 6 words). NEVER write "outside knowledge cutoff" or similar.
 - All money in Australian dollars/cents. One sentence per description.
+- EVERY price/figure field (AverageSalary, AverageHouse, MilkPrice, BreadPrice, EggsPrice, PetrolPrice, StampPrice, CinemaPrice, CadburyPrice, InflationRate) MUST be ONE exact figure only — e.g. "$1.60", "90c", "5.6%". NEVER use "approximately", "approx", "about", "around", "roughly", "~", and NEVER a range such as "$1.20-$1.50". If you are unsure, give the single best figure with no qualifier.
 Start with {{ and end with }}."""
 
 
@@ -303,6 +329,21 @@ def build_pack_data(name, dob, dop, api_key, progress=None):
               "FashionTrend", "Technology"):
         if k in research:
             research[k] = _clean(research[k])
+
+    # Each price/figure must be ONE exact value. Strip "Approximately" etc. and
+    # reject ranges/unknowns, so a bad or overflowing price is never printed.
+    for k in ("AverageSalary", "AverageHouse", "MilkPrice", "BreadPrice",
+              "EggsPrice", "PetrolPrice", "StampPrice", "CinemaPrice",
+              "CadburyPrice", "InflationRate"):
+        if not research.get(k) or str(research.get(k)).strip().lower() == "unknown":
+            continue
+        try:
+            research[k] = clean_price(research[k])
+        except ValueError:
+            warnings.append(
+                f"{k}: '{research[k]}' is not a single exact figure — left blank. "
+                f"Re-research or set it manually before printing.")
+            research[k] = ""
 
     ln = life_numbers(dob, dop)
     flower_name, flower_img, fwarn = birth_flower(dob.month)
