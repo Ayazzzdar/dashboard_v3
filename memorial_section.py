@@ -40,11 +40,13 @@ def _get_api_key():
 
 
 def _render_one(name, dob, dop, api_key, out_dir, order_id="", express=False,
-                item_index=0, item_count=1, copies=1, progress=None):
+                item_index=0, item_count=1, copies=1, merge="", progress=None):
     """Research + render one pack into out_dir; returns (paths, warnings).
 
     `copies` is the quantity ordered of this line item. When >1 the PNG file
     names carry a "(N COPIES)" tag so the printer knows how many to run off.
+    `merge` is a "(MERGE a+b+c)" tag (or "") from the Shopify order note when
+    the order should be merged with others.
     """
     tokens, warnings = build_pack_data(name, dob, dop, api_key, progress=progress)
     oid = order_id
@@ -55,6 +57,8 @@ def _render_one(name, dob, dop, api_key, out_dir, order_id="", express=False,
         disp_name = f"{disp_name} (EXPRESS)"
     if copies and int(copies) > 1:
         disp_name = f"{disp_name} ({int(copies)} COPIES)"
+    if merge:
+        disp_name = f"{disp_name} {merge}"
     paths = render_memorial_pack(tokens, out_dir, order_id=oid.strip(), name=disp_name)
     return paths, warnings
 
@@ -189,7 +193,8 @@ def render_memorial_section():
                         it["name"], it["dob"], it["dop"], api_key, out_dir,
                         order_id=it["order_name"], express=it["express"],
                         item_index=it["item_index"], item_count=it["item_count"],
-                        copies=copies, progress=lambda m: status.caption(m))
+                        copies=copies, merge=it.get("merge", ""),
+                        progress=lambda m: status.caption(m))
                     all_paths.extend(paths)
                     for w in warns:
                         st.warning(f"{it['order_name']}: {w}")

@@ -19,6 +19,7 @@ from settings_manager_v2 import (
     import_settings, reset_settings, get_color_presets, DEFAULT_SETTINGS
 )
 from lookup_tables import resolve_lookup_fields, get_number1_song_fallback
+from order_utils import merge_group_tag
 from png_export import render_png_section
 try:
     from memorial_section import render_memorial_section
@@ -805,7 +806,7 @@ def fetch_shopify_orders(api_token: str, store_url: str) -> List[Dict]:
             # orders ever showed. The cursor already remembers the filter.
             params = {
                 "limit": 250,
-                "fields": "id,name,email,line_items,fulfillment_status,created_at,shipping_lines",
+                "fields": "id,name,email,line_items,fulfillment_status,created_at,shipping_lines,note",
                 "page_info": page_info,
             }
         else:
@@ -814,7 +815,7 @@ def fetch_shopify_orders(api_token: str, store_url: str) -> List[Dict]:
                 "status": "any",
                 "fulfillment_status": "unfulfilled",
                 "limit": 250,
-                "fields": "id,name,email,line_items,fulfillment_status,created_at,shipping_lines",
+                "fields": "id,name,email,line_items,fulfillment_status,created_at,shipping_lines,note",
             }
 
         try:
@@ -1546,6 +1547,7 @@ def process_order(order: Dict, claude_api_key: str, item_index: int = 0, progres
         "OrderID": display_order,  # Include item suffix if multiple items
         "Name": full_name.upper(),
         "IsExpress": is_express_order(order),  # True = Express Tracked Shipping
+        "MergeTag": merge_group_tag(order.get("name", ""), order.get("note", "")),  # (MERGE ...) if the order note asks to merge
         "DayOfWeek": day_of_week,
         "MonthName": month_name,
         "Day": day,

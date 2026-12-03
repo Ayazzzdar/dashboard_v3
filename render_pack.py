@@ -63,6 +63,10 @@ def render_pack(order, output_dir):
     # Express orders get an (EXPRESS) tag in the filename (not on the artwork)
     if order.get("IsExpress"):
         name = f"{name} (EXPRESS)"
+    # Orders the staff asked to merge get a (MERGE a+b+c) tag so the packs that
+    # belong together are obvious in the file list (not on the artwork).
+    if order.get("MergeTag"):
+        name = f"{name} {order['MergeTag']}"
 
     paths = []
     for page_num, renderer in enumerate(PAGE_RENDERERS, start=1):

@@ -17,11 +17,13 @@ import re
 import time
 import requests
 
+from order_utils import merge_group_tag
+
 MEMORIAL_PRODUCT_ID = 9437528588443
 MEMORIAL_TITLE_HINT = "day you passed"
 
 API_VERSION = "2024-01"
-FIELDS = "id,name,email,line_items,fulfillment_status,created_at,shipping_lines"
+FIELDS = "id,name,email,line_items,fulfillment_status,created_at,shipping_lines,note"
 
 
 def _get(base, headers, params, timeout=30, max_retries=6):
@@ -162,6 +164,7 @@ def extract_memorial_orders(orders):
         lis = o.get("line_items", [])
         mem_idx = [i for i, li in enumerate(lis) if _is_memorial_item(li)]
         express = _is_express(o)
+        merge = merge_group_tag(o.get("name"), o.get("note"))
         for i in mem_idx:
             props = {p.get("name"): (p.get("value") or "")
                      for p in (lis[i].get("properties") or [])}
@@ -175,5 +178,6 @@ def extract_memorial_orders(orders):
                 "dop": (props.get("Date of Passing") or "").strip(),
                 "express": express,
                 "quantity": _quantity(lis[i]),
+                "merge": merge,
             })
     return out
