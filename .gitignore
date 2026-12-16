@@ -7,3 +7,6 @@ venv/
 
 # OS / editor
 .DS_Store
+
+# Dashboard runtime state (batch resume cache)
+processed_cache.json

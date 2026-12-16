@@ -2,13 +2,17 @@
 PNG export for the Day Archive dashboard.
 
 Renders the 5-page pack (transparent PNGs) for the orders held in
-st.session_state.processed_orders, and offers them as a zip download.
+st.session_state.processed_orders, and offers them as zip downloads.
 
 Key behaviour:
-- The rendered zip is cached in st.session_state, so clicking the download
-  button (which triggers a Streamlit rerun) never re-renders the packs.
-- The zip is built on disk, not in memory, to keep peak RAM low on large
-  batches (29 orders = 145 large PNGs).
+- Packs are streamed straight into a zip on disk and the loose PNGs are
+  deleted as they go, so a big batch never holds the images in memory.
+- The zip is split into PART_SIZE-order parts. Only the part you pick is
+  read into memory. A pack zips to ~2.3 MB, so 200 orders is ~465 MB: the
+  old version did `f.read()` on the whole zip and parked those bytes in
+  st.session_state, where Streamlit's own copy doubled it and blew the
+  ~1 GB Streamlit Cloud limit. A 25-order part is ~58 MB instead.
+- Only the zip PATHS live in session_state, so reruns stay cheap.
 
 Drop this file in the repo root next to dashboard_v3.py, then call:
     from png_export import render_png_section
@@ -17,6 +21,7 @@ Drop this file in the repo root next to dashboard_v3.py, then call:
 
 import gc
 import os
+import shutil
 import zipfile
 import tempfile
 
@@ -27,6 +32,12 @@ from render_pack import render_pack
 # Above this many orders, warn that it's a long job.
 LARGE_BATCH = 15
 
+# Orders per zip part. Keeps any single download (and so the peak memory
+# needed to serve it) to roughly PART_SIZE * 5 images.
+PART_SIZE = 25
+
+_STATE_KEYS = ("png_parts", "png_sig", "png_count", "png_dir")
+
 
 def _rerun():
     """st.rerun() on modern Streamlit, experimental_rerun() on older."""
@@ -36,7 +47,7 @@ def _rerun():
 
 
 def _orders_signature(processed_orders):
-    """Cheap fingerprint so we know if the cached zip matches these orders."""
+    """Cheap fingerprint so we know if the cached zips match these orders."""
     return (
         len(processed_orders),
         tuple(
@@ -44,6 +55,29 @@ def _orders_signature(processed_orders):
             for o in processed_orders[:50]
         ),
     )
+
+
+def _clear_parts():
+    """Delete the generated zips and forget them."""
+    out_dir = st.session_state.get("png_dir")
+    if out_dir and os.path.basename(out_dir).startswith("dayarchive_png_"):
+        shutil.rmtree(out_dir, ignore_errors=True)
+    else:
+        for part in st.session_state.get("png_parts") or []:
+            try:
+                os.remove(part["path"])
+            except OSError:
+                pass
+    for key in _STATE_KEYS:
+        st.session_state.pop(key, None)
+    gc.collect()
+
+
+def _mb(path):
+    try:
+        return os.path.getsize(path) / (1024 * 1024)
+    except OSError:
+        return 0.0
 
 
 def render_png_section(processed_orders):
@@ -64,33 +98,47 @@ def render_png_section(processed_orders):
     if total > LARGE_BATCH:
         st.info(
             f"{total} packs is a large batch ({total * 5} images). "
-            "Generating may take a few minutes - leave the tab open. "
-            "If it stalls, process fewer orders at a time."
+            f"They're written in parts of {PART_SIZE} packs so each download "
+            "stays a sensible size. Leave the tab open while it renders."
         )
 
-    # ---- Cached result: show the download button without re-rendering ----
-    cached = st.session_state.get("png_zip_data")
-    cached_sig = st.session_state.get("png_zip_sig")
+    # ---- Already generated: offer the parts without re-rendering ----
+    parts = st.session_state.get("png_parts")
+    if parts and st.session_state.get("png_sig") == sig:
+        # The temp dir can disappear if the app restarted; fall back to regen.
+        if all(os.path.exists(p["path"]) for p in parts):
+            st.success(
+                f"{st.session_state.get('png_count', 0)} PNGs ready "
+                f"in {len(parts)} part(s)."
+            )
+            if len(parts) > 1:
+                st.caption("Download each part in turn - only the part you "
+                           "pick is loaded into memory.")
+            labels = [
+                f"Part {i + 1} of {len(parts)} - {p['orders']} packs ({_mb(p['path']):.0f} MB)"
+                for i, p in enumerate(parts)
+            ]
+            idx = st.selectbox(
+                "Choose a part to download",
+                range(len(parts)),
+                format_func=lambda i: labels[i],
+                key="png_part_choice",
+            ) if len(parts) > 1 else 0
 
-    if cached is not None and cached_sig == sig:
-        size_mb = len(cached) / (1024 * 1024)
-        st.success(
-            f"{st.session_state.get('png_zip_count', 0)} PNGs ready "
-            f"({size_mb:.1f} MB)."
-        )
-        st.download_button(
-            label="📦 Download all PNGs (zip)",
-            data=cached,
-            file_name="day_archive_packs.zip",
-            mime="application/zip",
-            key="png_zip_download",
-        )
-        if st.button("🔄 Clear and regenerate", key="png_zip_clear"):
-            for k in ("png_zip_data", "png_zip_sig", "png_zip_count"):
-                st.session_state.pop(k, None)
-            gc.collect()
-            _rerun()
-        return
+            chosen = parts[idx]
+            with open(chosen["path"], "rb") as fh:
+                st.download_button(
+                    label=f"📦 Download {chosen['name']}",
+                    data=fh,
+                    file_name=chosen["name"],
+                    mime="application/zip",
+                    key="png_zip_download",
+                )
+            if st.button("🔄 Clear and regenerate", key="png_zip_clear"):
+                _clear_parts()
+                _rerun()
+            return
+        _clear_parts()   # stale paths, regenerate below
 
     # ---- Generate ----
     if st.button("🎨 Generate Print PNGs", type="primary", key="png_generate"):
@@ -98,50 +146,59 @@ def render_png_section(processed_orders):
         status = st.empty()
 
         out_dir = tempfile.mkdtemp(prefix="dayarchive_png_")
-        zip_path = os.path.join(out_dir, "day_archive_packs.zip")
-        count = 0
+        batches = [
+            processed_orders[i:i + PART_SIZE]
+            for i in range(0, total, PART_SIZE)
+        ]
+        parts, count, rendered = [], 0, 0
 
         try:
-            # Stream each pack straight into the zip on disk, then delete the
-            # PNGs, so we never hold 145 large images (or an 80MB buffer)
-            # in memory at once.
-            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
-                for i, order in enumerate(processed_orders, start=1):
-                    name = order.get("Name", "")
-                    status.markdown(f"**Rendering {i} of {total}** - {name}")
+            for part_no, batch in enumerate(batches, start=1):
+                zip_name = (
+                    "day_archive_packs.zip" if len(batches) == 1
+                    else f"day_archive_packs_part{part_no}_of_{len(batches)}.zip"
+                )
+                zip_path = os.path.join(out_dir, zip_name)
 
-                    paths = render_pack(order, out_dir)
-                    for p in paths:
-                        z.write(p, os.path.basename(p))
-                        os.remove(p)          # free disk immediately
-                        count += 1
+                # Stream each pack straight into the zip on disk and delete the
+                # PNGs as we go, so the images are never all held at once.
+                with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+                    for order in batch:
+                        rendered += 1
+                        status.markdown(
+                            f"**Rendering {rendered} of {total}** - "
+                            f"{order.get('Name', '')}"
+                        )
+                        for path in render_pack(order, out_dir):
+                            z.write(path, os.path.basename(path))
+                            os.remove(path)        # free disk immediately
+                            count += 1
+                        progress.progress(rendered / total)
+                        if rendered % 5 == 0:
+                            gc.collect()           # keep peak memory down
 
-                    progress.progress(i / total)
-                    if i % 5 == 0:
-                        gc.collect()          # keep peak memory down
+                parts.append({
+                    "path": zip_path,
+                    "name": zip_name,
+                    "orders": len(batch),
+                })
 
-            with open(zip_path, "rb") as f:
-                zip_bytes = f.read()
-
-            # cache so the download click doesn't re-render everything
-            st.session_state["png_zip_data"] = zip_bytes
-            st.session_state["png_zip_sig"] = sig
-            st.session_state["png_zip_count"] = count
+            # Only the paths go in session_state - never the zip bytes.
+            st.session_state["png_parts"] = parts
+            st.session_state["png_sig"] = sig
+            st.session_state["png_count"] = count
+            st.session_state["png_dir"] = out_dir
 
             status.markdown("**All PNGs rendered**")
             progress.progress(1.0)
 
         except Exception as e:
+            # Don't leave half-written zips and loose PNGs behind on disk.
+            shutil.rmtree(out_dir, ignore_errors=True)
             st.error(f"Error rendering PNGs: {e}")
             st.exception(e)
             return
         finally:
-            try:
-                if os.path.exists(zip_path):
-                    os.remove(zip_path)
-                os.rmdir(out_dir)
-            except OSError:
-                pass
             gc.collect()
 
-        _rerun()   # show the cached download button
+        _rerun()   # show the download buttons

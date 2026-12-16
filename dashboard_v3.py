@@ -10,6 +10,10 @@ import requests
 import json
 import re
 import time
+import gc
+import threading
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 import os
@@ -24,6 +28,14 @@ from order_utils import merge_group_tag
 # Research model for the birthday pack. Single place to change it.
 # (The memorial pack has its own CLAUDE_MODEL in memorial_research.py.)
 CLAUDE_MODEL = "claude-sonnet-5-5"
+
+# Researched orders are mirrored here so a batch can resume after a dropped
+# connection or an app restart instead of starting again from zero.
+PROGRESS_FILE = 'processed_cache.json'
+
+# Keep the in-memory log bounded; an unbounded log is what made large batches
+# crawl and then freeze the browser tab.
+MAX_LOG_ENTRIES = 400
 from png_export import render_png_section
 try:
     from memorial_section import render_memorial_section
@@ -251,7 +263,14 @@ if 'settings' not in st.session_state:
 if 'processing' not in st.session_state:
     st.session_state.processing = False
 if 'processed_orders' not in st.session_state:
-    st.session_state.processed_orders = []
+    # Resume: reload anything already researched so a dropped connection or an
+    # app restart mid-batch doesn't throw the work away.
+    try:
+        with open(PROGRESS_FILE, 'r') as _f:
+            _cached = json.load(_f)
+        st.session_state.processed_orders = _cached if isinstance(_cached, list) else []
+    except Exception:
+        st.session_state.processed_orders = []
 if 'current_order_index' not in st.session_state:
     st.session_state.current_order_index = 0
 if 'processing_log' not in st.session_state:
@@ -1498,6 +1517,59 @@ Return ONLY the JSON object. Start with {{ and end with }}."""
 # ORDER PROCESSING
 # ============================================================================
 
+def save_progress() -> None:
+    """Mirror the researched orders to disk so a batch can resume after a
+    dropped connection or an app restart."""
+    try:
+        with open(PROGRESS_FILE, 'w') as f:
+            json.dump(st.session_state.processed_orders, f, default=str)
+    except Exception:
+        pass  # progress mirroring is best-effort, never fail the run
+
+
+def clear_progress() -> None:
+    """Drop the researched orders (memory + disk) so the next run starts fresh."""
+    st.session_state.processed_orders = []
+    try:
+        if os.path.exists(PROGRESS_FILE):
+            os.remove(PROGRESS_FILE)
+    except OSError:
+        pass
+
+
+def add_log(order_label: str, message: str) -> None:
+    """Append to the processing log, keeping only the most recent entries.
+
+    The old code wrote every message straight into the page with st.write(),
+    so a 200-order batch added thousands of permanent elements and froze the
+    tab. The log is now bounded and rendered in one place by the caller.
+    """
+    log = st.session_state.processing_log
+    log.append({
+        "timestamp": datetime.now(),
+        "order": order_label,
+        "message": message,
+    })
+    if len(log) > MAX_LOG_ENTRIES:
+        del log[:-MAX_LOG_ENTRIES]
+
+
+def build_work_list(selected_objs: List[Dict]) -> List[tuple]:
+    """Flatten the selected orders into one entry per line item:
+    (order, item_index, display_label). The label matches the OrderID that
+    process_order writes, so completed work can be recognised on resume."""
+    work = []
+    for order in selected_objs:
+        count = get_line_item_count(order)
+        for item_idx in range(count):
+            if count > 1:
+                label = f"{order['name']} (Item {item_idx + 1}/{count})"
+            else:
+                label = order['name']
+            work.append((order, item_idx, label))
+    return work
+
+
 def process_order(order: Dict, claude_api_key: str, item_index: int = 0, progress_callback=None) -> Optional[Dict]:
     """Process a single order line item and return complete data
     
@@ -2172,111 +2244,161 @@ def main():
             st.info("🧪 **Test Mode Active** - Processing only selected orders")
         
         if st.session_state.selected_orders:
-            st.success(f"Ready to process {len(st.session_state.selected_orders)} selected orders")
-            
-            if st.button("🚀 Process Selected Orders", type="primary", disabled=st.session_state.processing):
+            # Flatten selection into one unit of work per line item, then skip
+            # anything already researched so a batch resumes instead of
+            # restarting (survives dropped connections and app restarts).
+            selected_objs = [
+                o for o in st.session_state.get('unfulfilled_orders', [])
+                if o['name'] in st.session_state.selected_orders
+            ]
+            work = build_work_list(selected_objs)
+            done_labels = {
+                o.get("OrderID") for o in st.session_state.processed_orders
+            }
+            remaining = [w for w in work if w[2] not in done_labels]
+            total_items = len(work)
+            done_count = total_items - len(remaining)
+
+            st.success(
+                f"{total_items} pack(s) selected — "
+                f"{done_count} done, {len(remaining)} remaining"
+            )
+
+            ctrl1, ctrl2, ctrl3 = st.columns(3)
+            with ctrl1:
+                workers = st.number_input(
+                    "Parallel researchers", min_value=1, max_value=12,
+                    value=int(st.session_state.settings.get('research_workers', 4)),
+                    help="How many orders to research at once. Higher is much "
+                         "faster; too high can hit Claude API rate limits.")
+                st.session_state.settings['research_workers'] = int(workers)
+            with ctrl2:
+                chunk_size = st.number_input(
+                    "Orders per run", min_value=5, max_value=200,
+                    value=int(st.session_state.settings.get('chunk_size', 25)),
+                    help="Each run processes this many, saves, then continues. "
+                         "Keeps every run short so a batch can't be lost.")
+                st.session_state.settings['chunk_size'] = int(chunk_size)
+            with ctrl3:
+                st.write("")
+                if st.button("🗑️ Clear results", use_container_width=True,
+                             help="Discard researched orders and start over"):
+                    clear_progress()
+                    st.session_state.auto_continue = False
+                    st.rerun()
+
+            start = st.button(
+                "🚀 Process / Resume", type="primary",
+                disabled=not remaining or st.session_state.get('processing', False))
+            if start:
+                st.session_state.auto_continue = True
+
+            if st.session_state.get('auto_continue') and remaining:
+                if st.button("⏹️ Stop after this run"):
+                    st.session_state.auto_continue = False
+
+            if (start or st.session_state.get('auto_continue')) and remaining:
                 if not claude_api_key:
                     st.error("Please enter Claude API key in sidebar")
+                    st.session_state.auto_continue = False
                 else:
+                    batch = remaining[:int(chunk_size)]
                     st.session_state.processing = True
-                    st.session_state.processed_orders = []
-                    
-                    # Progress containers
-                    progress_bar = st.progress(0)
+
+                    progress_bar = st.progress(done_count / total_items if total_items else 0.0)
                     status_text = st.empty()
-                    log_container = st.container()
-                    
-                    # Get selected orders
-                    selected_objs = [
-                        o for o in st.session_state.unfulfilled_orders
-                        if o['name'] in st.session_state.selected_orders
-                    ]
-                    
-                    # Calculate total items to process (not just orders)
-                    total_items = sum(get_line_item_count(o) for o in selected_objs)
-                    
-                    # Process each order's line items
-                    processed_count = 0
-                    for order in selected_objs:
-                        line_item_count = get_line_item_count(order)
-                        
-                        # Process each line item separately
-                        for item_idx in range(line_item_count):
-                            processed_count += 1
-                            progress = processed_count / total_items
-                            progress_bar.progress(progress)
-                            
-                            # Create display name
-                            if line_item_count > 1:
-                                display_name = f"{order['name']} (Item {item_idx + 1}/{line_item_count})"
+                    log_box = st.empty()          # ONE placeholder, overwritten
+                    recent = deque(maxlen=12)     # rolling tail of the log
+
+                    # Streamlit's script context must be attached to worker
+                    # threads or process_order can't read st.session_state.
+                    try:
+                        from streamlit.runtime.scriptrunner import (
+                            add_script_run_ctx, get_script_run_ctx)
+                        ctx = get_script_run_ctx()
+                    except Exception:
+                        add_script_run_ctx, ctx = None, None
+
+                    def _init_worker():
+                        if add_script_run_ctx and ctx is not None:
+                            add_script_run_ctx(threading.current_thread(), ctx)
+
+                    def _research(unit):
+                        """Runs in a worker thread: no Streamlit UI calls here."""
+                        order, item_idx, label = unit
+                        messages = []
+                        try:
+                            data = process_order(order, claude_api_key, item_idx,
+                                                 messages.append)
+                            return label, data, messages, None
+                        except Exception as exc:          # noqa: BLE001
+                            return label, None, messages, str(exc)
+
+                    completed = 0
+                    n_workers = max(1, min(int(workers), len(batch)))
+                    # Only go parallel if we can hand the Streamlit context to
+                    # the workers; otherwise process_order couldn't read
+                    # session_state from a thread. Fall back to sequential.
+                    parallel = n_workers > 1 and ctx is not None and add_script_run_ctx is not None
+
+                    def _run_batch():
+                        if parallel:
+                            with ThreadPoolExecutor(max_workers=n_workers,
+                                                    initializer=_init_worker) as pool:
+                                futures = [pool.submit(_research, u) for u in batch]
+                                for future in as_completed(futures):
+                                    yield future.result()
+                        else:
+                            for unit in batch:
+                                yield _research(unit)
+
+                    try:
+                        for label, data, messages, error in _run_batch():
+                            completed += 1
+
+                            if data:
+                                st.session_state.processed_orders.append(data)
+                                st.session_state.total_processed_today += 1
+                                recent.append(f"✅ {label}")
                             else:
-                                display_name = order['name']
-                            
-                            status_text.markdown(f"**Processing {processed_count} of {total_items}** ({display_name})")
-                            
-                            def log(msg):
-                                with log_container:
-                                    st.write(msg)
-                                st.session_state.processing_log.append({
-                                    "timestamp": datetime.now(),
-                                    "order": display_name,
-                                    "message": msg
-                                })
-                            
-                            try:
-                                order_data = process_order(order, claude_api_key, item_idx, log)
-                                
-                                if order_data:
-                                    st.session_state.processed_orders.append(order_data)
-                                    st.session_state.total_processed_today += 1
-                                else:
-                                    st.session_state.error_log.append({
-                                        "timestamp": datetime.now(),
-                                        "order": display_name,
-                                        "error": "Processing failed"
-                                    })
-                            
-                            except Exception as e:
+                                reason = error or "Processing failed"
                                 st.session_state.error_log.append({
                                     "timestamp": datetime.now(),
-                                    "order": display_name,
-                                    "error": str(e)
+                                    "order": label,
+                                    "error": reason,
                                 })
-                                log(f"❌ Error: {str(e)}")
-                    
-                    # Complete
-                    st.session_state.processing = False
-                    progress_bar.progress(1.0)
-                    status_text.markdown("**✅ Processing Complete!**")
-                    
-                    # Generate CSV
-                    if st.session_state.processed_orders:
-                        try:
-                            filepath = save_csv(
-                                st.session_state.processed_orders,
-                                st.session_state.settings
-                            )
-                            
-                            st.success(f"✅ Generated {os.path.basename(filepath)}")
-                            
-                            # Download button
-                            df = pd.DataFrame(st.session_state.processed_orders)
-                            csv_data = df.to_csv(index=False).encode('utf-8')
-                            
-                            st.download_button(
-                                label="📥 Download CSV",
-                                data=csv_data,
-                                file_name=os.path.basename(filepath),
-                                mime="text/csv"
-                            )
-                            
-                            # Preview
-                            with st.expander("👁️ Preview Data"):
-                                st.dataframe(df.head(10))
-                        
-                        except Exception as e:
-                            st.error(f"Error saving CSV: {e}")
-        
+                                recent.append(f"❌ {label} — {reason[:120]}")
+
+                            for message in messages:
+                                add_log(label, message)
+
+                            overall = done_count + completed
+                            status_text.markdown(
+                                f"**Processing {overall} of {total_items}** "
+                                f"({n_workers} at a time) — last: {label}")
+                            log_box.markdown("  \n".join(recent))
+                            progress_bar.progress(min(overall / total_items, 1.0))
+                    finally:
+                        st.session_state.processing = False
+                        save_progress()        # durable: survives a restart
+                        gc.collect()
+
+                    still_left = len(remaining) - len(batch)
+                    if still_left > 0 and st.session_state.get('auto_continue'):
+                        st.rerun()             # next chunk, short run again
+                    else:
+                        st.session_state.auto_continue = False
+                        status_text.markdown("**✅ Processing Complete!**")
+                        progress_bar.progress(1.0)
+                        if st.session_state.processed_orders:
+                            try:
+                                filepath = save_csv(
+                                    st.session_state.processed_orders,
+                                    st.session_state.settings)
+                                st.success(f"✅ Generated {os.path.basename(filepath)}")
+                            except Exception as e:
+                                st.error(f"Error saving CSV: {e}")
+
         else:
             st.info("Select orders from the Orders tab to process")
         
@@ -2293,6 +2415,8 @@ def main():
                 mime="text/csv",
                 key="persist_csv_dl",
             )
+            with st.expander("👁️ Preview Data"):
+                st.dataframe(df_persist.head(10))
             render_png_section(st.session_state.processed_orders)
     
     # ========================================================================
