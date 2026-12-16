@@ -2436,22 +2436,42 @@ def main():
                     by_order[order] = []
                 by_order[order].append(log)
             
-            # Display
-            for order, logs in by_order.items():
+            # Only the most recent orders get an expander each. On a 200-order
+            # batch, one expander per order (plus a caption per event) is
+            # hundreds of elements rebuilt on every rerun, which is what made
+            # big batches crawl.
+            HISTORY_ORDERS_SHOWN = 25
+            recent_orders = list(by_order.items())[-HISTORY_ORDERS_SHOWN:]
+            if len(by_order) > HISTORY_ORDERS_SHOWN:
+                st.caption(
+                    f"Showing the last {HISTORY_ORDERS_SHOWN} of "
+                    f"{len(by_order)} orders."
+                )
+            for order, logs in recent_orders:
                 with st.expander(f"📋 {order} ({len(logs)} events)"):
                     for log in logs:
-                        st.caption(f"{log['timestamp'].strftime('%H:%M:%S')} - {log['message']}")
-        
+                        stamp = log['timestamp']
+                        stamp = stamp.strftime('%H:%M:%S') if hasattr(stamp, 'strftime') else str(stamp)
+                        st.caption(f"{stamp} - {log['message']}")
+
         else:
             st.info("No processing history yet")
-        
-        # Show processed orders
+
+        # Show processed orders. One table, not one st.success per order -
+        # 200 success boxes rebuilt on every rerun is pure overhead.
         if st.session_state.processed_orders:
             st.markdown("---")
-            st.subheader("✅ Successfully Processed")
-            
-            for order_data in st.session_state.processed_orders:
-                st.success(f"{order_data['OrderID']} - {order_data['Name']}")
+            st.subheader(
+                f"✅ Successfully Processed ({len(st.session_state.processed_orders)})"
+            )
+            st.dataframe(
+                pd.DataFrame([
+                    {"Order": o.get("OrderID", ""), "Name": o.get("Name", "")}
+                    for o in st.session_state.processed_orders
+                ]),
+                use_container_width=True,
+                hide_index=True,
+            )
     
     # ========================================================================
     # TAB 4: ERRORS
@@ -2462,12 +2482,24 @@ def main():
         if st.session_state.error_log:
             st.error(f"**{len(st.session_state.error_log)} errors logged**")
             
+            st.caption(
+                "Failed orders stay in the queue — press 🚀 Process / Resume on "
+                "the Processing tab and they'll be researched again."
+            )
+            if st.button("🧹 Clear error log", key="clear_error_log"):
+                st.session_state.error_log = []
+                st.rerun()
+
+            # An order can fail more than once (a later run retries it). The old
+            # per-order "Retry" button keyed on the order number, so a second
+            # failure for the same order raised StreamlitDuplicateElementKey and
+            # stopped the whole page rendering. The button is gone (Process /
+            # Resume already retries failures) and nothing here is keyed.
             for error in st.session_state.error_log:
-                with st.expander(f"❌ {error['order']} - {error['timestamp'].strftime('%H:%M:%S')}"):
+                stamp = error['timestamp']
+                stamp = stamp.strftime('%H:%M:%S') if hasattr(stamp, 'strftime') else str(stamp)
+                with st.expander(f"❌ {error['order']} - {stamp}"):
                     st.code(error['error'])
-                    
-                    if st.button(f"🔄 Retry {error['order']}", key=f"retry_{error['order']}"):
-                        st.info("Retry functionality coming soon")
         
         else:
             st.success("No errors! 🎉")
