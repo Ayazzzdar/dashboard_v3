@@ -1428,7 +1428,8 @@ Return ONLY the JSON object. Start with {{ and end with }}."""
     data = {
         "model": CLAUDE_MODEL,
         "max_tokens": 8192,  # Maximum allowed for comprehensive, detailed responses
-        "temperature": 0.3,  # Lower temperature for more accurate, factual responses
+        # NOTE: no "temperature" — Sonnet 5.5 rejects it ("temperature is
+        # deprecated for this model"). The model handles sampling itself.
         "messages": [{
             "role": "user",
             "content": prompt

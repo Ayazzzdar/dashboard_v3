@@ -216,7 +216,9 @@ Start with {{ and end with }}."""
 
 def _call_claude(month_name, day, year, api_key, timeout=180):
     headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
-    body = {"model": CLAUDE_MODEL, "max_tokens": 4096, "temperature": 0.3,
+    # No "temperature": Sonnet 5.5 rejects it ("temperature is deprecated for
+    # this model"); the model handles sampling itself.
+    body = {"model": CLAUDE_MODEL, "max_tokens": 4096,
             "messages": [{"role": "user", "content": _prompt(month_name, day, year)}]}
     r = requests.post(CLAUDE_URL, headers=headers, json=body, timeout=timeout)
     if r.status_code != 200:
