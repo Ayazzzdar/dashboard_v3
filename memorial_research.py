@@ -28,7 +28,7 @@ import lookup_tables as LT
 _HERE = os.path.dirname(os.path.abspath(__file__))
 ASSETS_DIR = os.path.join(_HERE, "memorial", "assets")
 
-CLAUDE_MODEL = "claude-sonnet-4-6"
+CLAUDE_MODEL = "claude-sonnet-5-5"
 CLAUDE_URL = "https://api.anthropic.com/v1/messages"
 
 # Birth-month flower (name, asset filename). Falls back to daffodil until the
