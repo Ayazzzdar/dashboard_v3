@@ -20,6 +20,10 @@ from settings_manager_v2 import (
 )
 from lookup_tables import resolve_lookup_fields, get_number1_song_fallback
 from order_utils import merge_group_tag
+
+# Research model for the birthday pack. Single place to change it.
+# (The memorial pack has its own CLAUDE_MODEL in memorial_research.py.)
+CLAUDE_MODEL = "claude-sonnet-5-5"
 from png_export import render_png_section
 try:
     from memorial_section import render_memorial_section
@@ -1422,7 +1426,7 @@ Return ONLY the JSON object. Start with {{ and end with }}."""
     timeout = st.session_state.settings.get('timeout_duration', 180)
     
     data = {
-        "model": "claude-sonnet-5-5",
+        "model": CLAUDE_MODEL,
         "max_tokens": 8192,  # Maximum allowed for comprehensive, detailed responses
         "temperature": 0.3,  # Lower temperature for more accurate, factual responses
         "messages": [{
@@ -1436,7 +1440,11 @@ Return ONLY the JSON object. Start with {{ and end with }}."""
         
         if response.status_code != 200:
             if progress_callback:
-                progress_callback(f"❌ Claude API error: {response.status_code}")
+                # Include the API's own message. A bare status code hides the
+                # cause (unknown model id, bad parameter, rate limit, ...).
+                progress_callback(
+                    f"❌ Claude API error {response.status_code} "
+                    f"(model {CLAUDE_MODEL}): {response.text[:300]}")
             return {}
         
         result = response.json()
