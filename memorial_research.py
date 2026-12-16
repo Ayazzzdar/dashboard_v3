@@ -216,14 +216,25 @@ Start with {{ and end with }}."""
 
 def _call_claude(month_name, day, year, api_key, timeout=180):
     headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
-    # No "temperature": Sonnet 5.5 rejects it ("temperature is deprecated for
-    # this model"); the model handles sampling itself.
+    # No "temperature"/"top_p"/"top_k": Sonnet 5.5 rejects sampling parameters
+    # with a 400. It also thinks by default (billed, and counted against
+    # max_tokens), so turn up-front thinking off for this single-shot JSON call
+    # — "between_tools" is the documented off-switch ("disabled" returns 400).
     body = {"model": CLAUDE_MODEL, "max_tokens": 4096,
+            "thinking": {"type": "between_tools"},
             "messages": [{"role": "user", "content": _prompt(month_name, day, year)}]}
     r = requests.post(CLAUDE_URL, headers=headers, json=body, timeout=timeout)
     if r.status_code != 200:
         raise RuntimeError(f"Claude API error {r.status_code}: {r.text[:300]}")
-    text = r.json()["content"][0]["text"].replace("```json", "").replace("```", "").strip()
+    payload = r.json()
+    # A response can start with thinking blocks, so read text blocks by type
+    # rather than assuming content[0] is the text.
+    text = "".join(b.get("text", "") for b in (payload.get("content") or [])
+                   if b.get("type") == "text").strip()
+    if not text:
+        raise RuntimeError(
+            f"Claude returned no text (stop_reason={payload.get('stop_reason')})")
+    text = text.replace("```json", "").replace("```", "").strip()
     a, b = text.find("{"), text.rfind("}")
     if a != -1 and b != -1:
         text = text[a:b + 1]

@@ -1428,8 +1428,13 @@ Return ONLY the JSON object. Start with {{ and end with }}."""
     data = {
         "model": CLAUDE_MODEL,
         "max_tokens": 8192,  # Maximum allowed for comprehensive, detailed responses
-        # NOTE: no "temperature" — Sonnet 5.5 rejects it ("temperature is
-        # deprecated for this model"). The model handles sampling itself.
+        # NOTE: no "temperature"/"top_p"/"top_k" — Sonnet 5.5 rejects sampling
+        # parameters with a 400 ("temperature is deprecated for this model").
+        # Sonnet 5.5 thinks by default, and thinking is billed and counted
+        # against max_tokens. This is a single-shot JSON call with no tools, so
+        # turn up-front thinking off. "between_tools" is the documented
+        # off-switch; {"type": "disabled"} returns a 400 on this model.
+        "thinking": {"type": "between_tools"},
         "messages": [{
             "role": "user",
             "content": prompt
@@ -1449,7 +1454,18 @@ Return ONLY the JSON object. Start with {{ and end with }}."""
             return {}
         
         result = response.json()
-        text_content = result["content"][0]["text"]
+        # A Sonnet 5.5 response can start with thinking blocks, so read the
+        # text block(s) by type instead of assuming content[0] is the text.
+        text_content = "".join(
+            b.get("text", "") for b in (result.get("content") or [])
+            if b.get("type") == "text"
+        ).strip()
+        if not text_content:
+            if progress_callback:
+                progress_callback(
+                    f"❌ Claude returned no text "
+                    f"(stop_reason={result.get('stop_reason')})")
+            return {}
         
         # Clean up markdown
         text_content = text_content.replace("```json", "").replace("```", "").strip()
