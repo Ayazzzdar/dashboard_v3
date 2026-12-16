@@ -7,11 +7,12 @@ st.session_state.processed_orders, and offers them as zip downloads.
 Key behaviour:
 - Packs are streamed straight into a zip on disk and the loose PNGs are
   deleted as they go, so a big batch never holds the images in memory.
-- The zip is split into PART_SIZE-order parts. Only the part you pick is
-  read into memory. A pack zips to ~2.3 MB, so 200 orders is ~465 MB: the
-  old version did `f.read()` on the whole zip and parked those bytes in
-  st.session_state, where Streamlit's own copy doubled it and blew the
-  ~1 GB Streamlit Cloud limit. A 25-order part is ~58 MB instead.
+- A batch of up to SINGLE_ZIP_MAX packs comes down as one zip. Above that it
+  is split into PART_SIZE-order parts and only the part you pick is read
+  into memory. A pack zips to ~2.3 MB, so 200 orders is ~465 MB: the old
+  version did `f.read()` on the whole zip and parked those bytes in
+  st.session_state, where Streamlit's own copy doubled it and exhausted the
+  container. A 25-order part is ~58 MB instead.
 - Only the zip PATHS live in session_state, so reruns stay cheap.
 
 Drop this file in the repo root next to dashboard_v3.py, then call:
@@ -32,9 +33,20 @@ from render_pack import render_pack
 # Above this many orders, warn that it's a long job.
 LARGE_BATCH = 15
 
-# Orders per zip part. Keeps any single download (and so the peak memory
-# needed to serve it) to roughly PART_SIZE * 5 images.
+# Orders per zip part once a batch is big enough to need splitting. Keeps any
+# single download (and so the peak memory needed to serve it) to roughly
+# PART_SIZE * 5 images, about 58 MB.
 PART_SIZE = 25
+
+# Batches up to this many packs come down as ONE file. A pack zips to ~2.3 MB,
+# so 50 packs is ~115 MB - well within what the container can hold while it
+# serves the download, and it saves splitting a normal day's orders in two.
+SINGLE_ZIP_MAX = 50
+
+
+def _plan_part_size(total):
+    """Packs per zip: one file for a normal batch, split for a big one."""
+    return total if total <= SINGLE_ZIP_MAX else PART_SIZE
 
 _STATE_KEYS = ("png_parts", "png_sig", "png_count", "png_dir")
 
@@ -96,10 +108,16 @@ def render_png_section(processed_orders):
     )
 
     if total > LARGE_BATCH:
+        if total > SINGLE_ZIP_MAX:
+            split_note = (
+                f"They're written in parts of {PART_SIZE} packs so each "
+                "download stays a sensible size. "
+            )
+        else:
+            split_note = "They come down as one zip. "
         st.info(
             f"{total} packs is a large batch ({total * 5} images). "
-            f"They're written in parts of {PART_SIZE} packs so each download "
-            "stays a sensible size. Leave the tab open while it renders."
+            f"{split_note}Leave the tab open while it renders."
         )
 
     # ---- Already generated: offer the parts without re-rendering ----
@@ -111,28 +129,45 @@ def render_png_section(processed_orders):
                 f"{st.session_state.get('png_count', 0)} PNGs ready "
                 f"in {len(parts)} part(s)."
             )
+            # One button per part, each with its own key. The old version had a
+            # single button fed by a dropdown: pressing it twice without
+            # changing the dropdown silently downloaded the same part again,
+            # so the other packs never arrived. Each part now says exactly
+            # which packs it holds, in the label AND the filename.
             if len(parts) > 1:
-                st.caption("Download each part in turn - only the part you "
-                           "pick is loaded into memory.")
-            labels = [
-                f"Part {i + 1} of {len(parts)} - {p['orders']} packs ({_mb(p['path']):.0f} MB)"
-                for i, p in enumerate(parts)
-            ]
-            idx = st.selectbox(
-                "Choose a part to download",
-                range(len(parts)),
-                format_func=lambda i: labels[i],
-                key="png_part_choice",
-            ) if len(parts) > 1 else 0
+                st.warning(
+                    f"This batch is in {len(parts)} parts - **download every "
+                    "one**. Each button below is a different set of packs; "
+                    "check the pack numbers in the filenames."
+                )
+                idx = st.radio(
+                    "Part to download",
+                    range(len(parts)),
+                    format_func=lambda i: (
+                        f"Part {i + 1} of {len(parts)} - packs "
+                        f"{parts[i].get('first', '?')}-{parts[i].get('last', '?')} "
+                        f"({parts[i]['orders']} packs, {_mb(parts[i]['path']):.0f} MB)"
+                    ),
+                    key="png_part_choice",
+                    horizontal=False,
+                )
+            else:
+                idx = 0
 
             chosen = parts[idx]
+            span = (f"packs {chosen.get('first', '?')}-{chosen.get('last', '?')}"
+                    if len(parts) > 1 else f"all {chosen['orders']} packs")
             with open(chosen["path"], "rb") as fh:
                 st.download_button(
-                    label=f"📦 Download {chosen['name']}",
+                    label=f"⬇️ Download part {idx + 1} of {len(parts)} ({span})"
+                          if len(parts) > 1 else
+                          f"📦 Download all {chosen['orders']} packs",
                     data=fh,
                     file_name=chosen["name"],
                     mime="application/zip",
-                    key="png_zip_download",
+                    # Key varies with the part, so each is its own widget and
+                    # can never serve a previous part's bytes.
+                    key=f"png_zip_download_{idx}",
                 )
             if st.button("🔄 Clear and regenerate", key="png_zip_clear"):
                 _clear_parts()
@@ -146,17 +181,23 @@ def render_png_section(processed_orders):
         status = st.empty()
 
         out_dir = tempfile.mkdtemp(prefix="dayarchive_png_")
+        part_size = _plan_part_size(total)
         batches = [
-            processed_orders[i:i + PART_SIZE]
-            for i in range(0, total, PART_SIZE)
+            processed_orders[i:i + part_size]
+            for i in range(0, total, part_size)
         ]
         parts, count, rendered = [], 0, 0
 
         try:
             for part_no, batch in enumerate(batches, start=1):
+                # Which packs (1-based) this part holds, so the filename itself
+                # shows whether two downloads are the same part.
+                first = (part_no - 1) * part_size + 1
+                last = first + len(batch) - 1
                 zip_name = (
                     "day_archive_packs.zip" if len(batches) == 1
-                    else f"day_archive_packs_part{part_no}_of_{len(batches)}.zip"
+                    else f"day_archive_packs_part{part_no}of{len(batches)}"
+                         f"_packs{first}-{last}.zip"
                 )
                 zip_path = os.path.join(out_dir, zip_name)
 
@@ -181,6 +222,8 @@ def render_png_section(processed_orders):
                     "path": zip_path,
                     "name": zip_name,
                     "orders": len(batch),
+                    "first": first,
+                    "last": last,
                 })
 
             # Only the paths go in session_state - never the zip bytes.
