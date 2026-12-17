@@ -924,9 +924,33 @@ def extract_personalization_data(order: Dict, item_index: int = 0) -> Optional[t
             full_name = edits['full_name']
         if edits.get('birthday'):
             birthday = edits['birthday']
-    
+
+    # Fill in a missing "19" when 20xx would be a future date, so an obvious
+    # "51" -> "1951" doesn't need fixing by hand. Anything genuinely ambiguous
+    # is left as typed and stays flagged. Runs after the manual edits so a
+    # hand-typed short year is completed too.
+    birthday, _ = complete_short_year(birthday)
+
     # Return tuple even if values are empty strings (so we can edit them)
     return (full_name or "", birthday or "")
+
+def raw_birthday_value(order: Dict, item_index: int = 0) -> str:
+    """The birthday exactly as it arrived (or as hand-edited), before any
+    missing '19' is filled in. Used only so the row can show what was
+    assumed - everything else reads the completed value."""
+    items = order.get("line_items", [])
+    if item_index >= len(items):
+        return ""
+    value = ""
+    for prop in items[item_index].get("properties", []):
+        if prop.get("name") == "Birthday":
+            value = prop.get("value") or ""
+    edit_key = f"{order['name']}_item{item_index}"
+    edits = st.session_state.get('order_edits', {}).get(edit_key, {})
+    if edits.get('birthday'):
+        value = edits['birthday']
+    return value
+
 
 def get_line_item_count(order: Dict) -> int:
     """Get the number of line items in an order"""
@@ -965,6 +989,43 @@ def parse_order_range(text):
     lo = int(m.group(1))
     hi = int(m.group(2)) if m.group(2) else lo
     return (min(lo, hi), max(lo, hi))
+
+
+def complete_short_year(birthday, today=None):
+    """Fill in a missing '19' when that is the only possible reading.
+
+    Customers often type the year as two digits ("11/08/51"). When the 20xx
+    reading would be a date in the FUTURE - 11/08/2051 - the only thing they
+    can have meant is 1951, so there is nothing to ask about and the date is
+    completed automatically.
+
+    When both readings are in the past it stays untouched and stays flagged:
+    "15/03/15" really could be 2015 (a child's pack) or 1915 (a 111th
+    birthday), and guessing would silently print the wrong year on a keepsake.
+
+    Returns (birthday, completed_year_or_None). The second value is the year
+    filled in, so the UI can show what was assumed.
+    """
+    b = (birthday or "").strip()
+    m = re.match(r'^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2})$', b)
+    if not m:
+        return b, None                       # not a 2-digit year; leave alone
+    d, mo, yy = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (1 <= mo <= 12 and 1 <= d <= 31):
+        return b, None                       # a real mess - keep flagging it
+    today = today or datetime.now()
+    try:
+        candidate_2000s = datetime(2000 + yy, mo, d)
+    except ValueError:
+        return b, None                       # not a real date either way
+    if candidate_2000s <= today:
+        return b, None                       # 20xx is possible too - ambiguous
+    year = 1900 + yy
+    try:
+        datetime(year, mo, d)
+    except ValueError:
+        return b, None                       # e.g. 29/02 in a non-leap year
+    return f"{d:02d}/{mo:02d}/{year}", year
 
 
 def birthday_issue(birthday):
@@ -1766,6 +1827,212 @@ def save_csv(data: List[Dict], settings: dict) -> str:
 # MAIN DASHBOARD
 # ============================================================================
 
+def rerun_this_row():
+    """Rerun only the current fragment, falling back to a full rerun on
+    Streamlit versions without fragment scope. The edit widgets are drawn
+    before the pencil/save button that toggles them, so a second pass is
+    needed for the row to switch modes - it just doesn't have to be a pass
+    over every other order on the page."""
+    try:
+        st.rerun(scope="fragment")
+    except TypeError:
+        st.rerun()
+
+
+@st.fragment
+def render_order_item_row(order: Dict, item_idx: int, line_item_count: int) -> None:
+    """Render one line item's row.
+
+    This is a fragment: clicking the pencil or save button inside it reruns
+    only this row, not every order on the page. Editing used to trigger two
+    full reruns (the click, plus an explicit st.rerun()), which re-rendered
+    hundreds of widgets and made each edit take seconds.
+
+    Ticking the checkbox still reruns the whole app, so the "Selected: N"
+    count above the list stays correct.
+    """
+    personalization = extract_personalization_data(order, item_idx)
+
+    # Extract values
+    full_name = personalization[0] if personalization else ""
+    birthday = personalization[1] if personalization else ""
+
+    # Create unique keys for this order+item combination
+    item_key = f"{order['name']}_item{item_idx}"
+    edit_key = f"edit_{item_key}"
+    is_editing = st.session_state.get(edit_key, False)
+
+    # Flag a wrong-looking birthday in red (only for personalization
+    # items, i.e. ones that carry a name/birthday — not add-ons).
+    display_name = order['name']
+    if line_item_count > 1:
+        display_name = f"{order['name']} ({item_idx + 1}/{line_item_count})"
+    dob_issue = birthday_issue(birthday) if (full_name or birthday) else ""
+    if dob_issue:
+        st.markdown(
+            f"<div style='background:#7f1d1d;color:#fecaca;padding:6px 12px;"
+            f"border-radius:6px;margin:0.4rem 0 0;font-weight:600'>"
+            f"⚠️ {display_name} — birthday needs checking: {dob_issue} "
+            f"Click ✏️ to fix.</div>", unsafe_allow_html=True)
+
+    # Check if this order has notes (only check on first item)
+    has_notes = False
+    if item_idx == 0:
+        has_notes = bool(st.session_state.order_notes.get(order['name'], "").strip())
+
+    # Apply background color if notes exist
+    if has_notes and item_idx == 0:
+        st.markdown(
+            f"<div style='background-color: #1F2937; padding: 0.8rem; border-radius: 6px; margin: 0.3rem 0;'>",
+            unsafe_allow_html=True
+        )
+
+    col1, col2, col3, col4, col5, col6 = st.columns([0.8, 2, 1.5, 1.5, 0.7, 2])
+
+    with col1:
+        # Show order number (add suffix if multiple items)
+        display_name = order['name']
+        if line_item_count > 1:
+            display_name = f"{order['name']} ({item_idx + 1}/{line_item_count})"
+
+        # Checkbox - only the first item of each order can be selected
+        if item_idx == 0:
+            is_checked = order['name'] in st.session_state.selected_orders
+
+            checked = st.checkbox(
+                display_name,
+                value=is_checked,
+                key=f"cb_{item_key}_{is_checked}"
+            )
+            if checked and order['name'] not in st.session_state.selected_orders:
+                st.session_state.selected_orders.append(order['name'])
+            elif not checked and order['name'] in st.session_state.selected_orders:
+                st.session_state.selected_orders.remove(order['name'])
+            if checked != is_checked:
+                # Selection changed: rerun the whole app (not just this
+                # fragment) so the "Selected: N orders" count stays right.
+                st.rerun()
+        else:
+            # For subsequent items, just show the label
+            st.write(display_name)
+
+    with col2:
+        if is_editing:
+            # Edit mode - show input field with current value
+            new_name = st.text_input(
+                "Full Name",
+                value=full_name,
+                key=f"edit_name_{item_key}",
+                placeholder="Enter full name",
+                label_visibility="collapsed"
+            )
+        else:
+            # Display mode - show value or "No data"
+            if full_name:
+                st.write(f"**{full_name}**")
+            else:
+                st.write("_No data_")
+
+    with col3:
+        if is_editing:
+            # Edit mode - show input field with current value
+            new_birthday = st.text_input(
+                "Birthday",
+                value=birthday,
+                placeholder="DD/MM/YYYY",
+                key=f"edit_birthday_{item_key}",
+                label_visibility="collapsed"
+            )
+        else:
+            # Display mode - show value (red if it needs checking)
+            if birthday and dob_issue:
+                st.markdown(f"<span style='color:#f87171;font-weight:600'>🎂 {birthday} ⚠️</span>",
+                            unsafe_allow_html=True)
+            elif birthday:
+                raw_bd = raw_birthday_value(order, item_idx)
+                _, filled_year = complete_short_year(raw_bd)
+                if filled_year:
+                    # Completed automatically - show what was
+                    # assumed so it can still be eyeballed.
+                    st.markdown(
+                        f"<span style='color:#93c5fd;font-weight:600'>"
+                        f"🎂 {birthday}</span>",
+                        unsafe_allow_html=True)
+                    st.caption(f"auto: '{raw_bd[-2:]} → {filled_year}")
+                else:
+                    st.write(f"🎂 {birthday}")
+            elif dob_issue:
+                st.markdown("<span style='color:#f87171;font-weight:600'>— no birthday ⚠️</span>",
+                            unsafe_allow_html=True)
+            else:
+                st.write("—")
+
+    with col4:
+        # Only show date for first item of each order
+        if item_idx == 0:
+            order_date = datetime.fromisoformat(order['created_at'].replace('Z', '+00:00'))
+            st.write(f"📅 {order_date.strftime('%b %d, %Y')}")
+        else:
+            st.write("")  # Empty for subsequent items
+
+    with col5:
+        # Show edit/save button for each line item
+        if not is_editing:
+            if st.button("✏️", key=f"btn_edit_{item_key}", use_container_width=True, help="Edit this item"):
+                st.session_state[edit_key] = True
+                rerun_this_row()   # this row only, not the whole order list
+        else:
+            # Show save/cancel buttons when editing
+            if st.button("💾", key=f"btn_save_{item_key}", use_container_width=True, help="Save changes"):
+                # Get the new values
+                name_input_key = f"edit_name_{item_key}"
+                birthday_input_key = f"edit_birthday_{item_key}"
+
+                # Initialize order_edits if needed
+                if 'order_edits' not in st.session_state:
+                    st.session_state.order_edits = {}
+
+                # Save the edits with item-specific key
+                st.session_state.order_edits[item_key] = {
+                    'full_name': st.session_state.get(name_input_key, ""),
+                    'birthday': st.session_state.get(birthday_input_key, "")
+                }
+
+                # Exit edit mode, redrawing this row only.
+                st.session_state[edit_key] = False
+                rerun_this_row()
+
+    with col6:
+        # Internal notes - only for first item of each order
+        if item_idx == 0:
+            note_value = st.session_state.order_notes.get(order['name'], "")
+            note = st.text_input(
+                "Internal Notes",
+                value=note_value,
+                key=f"note_{order['name']}",
+                placeholder="Notes (won't be processed)",
+                label_visibility="collapsed",
+                help="Internal notes - only visible in dashboard, never sent to CSV or processing"
+            )
+            # Save note to session state AND to file
+            if note != note_value:
+                st.session_state.order_notes[order['name']] = note
+                # Save to persistent file
+                try:
+                    with open('order_notes.json', 'w') as f:
+                        json.dump(st.session_state.order_notes, f)
+                except:
+                    pass  # Silently fail if can't write
+
+    # Close the background div if it was opened
+    if has_notes and item_idx == 0:
+        st.markdown("</div>", unsafe_allow_html=True)
+
+    # Add a subtle separator between line items from the same order
+    if item_idx < line_item_count - 1:
+        st.markdown("<div style='border-bottom: 1px dashed #333; margin: 0.3rem 0;'></div>", unsafe_allow_html=True)
+
+
 def main():
     """Main dashboard application"""
     
@@ -2060,172 +2327,7 @@ def main():
                 
                 # Display each line item separately
                 for item_idx in range(line_item_count):
-                    personalization = extract_personalization_data(order, item_idx)
-                    
-                    # Extract values
-                    full_name = personalization[0] if personalization else ""
-                    birthday = personalization[1] if personalization else ""
-                    
-                    # Create unique keys for this order+item combination
-                    item_key = f"{order['name']}_item{item_idx}"
-                    edit_key = f"edit_{item_key}"
-                    is_editing = st.session_state.get(edit_key, False)
-
-                    # Flag a wrong-looking birthday in red (only for personalization
-                    # items, i.e. ones that carry a name/birthday — not add-ons).
-                    display_name = order['name']
-                    if line_item_count > 1:
-                        display_name = f"{order['name']} ({item_idx + 1}/{line_item_count})"
-                    dob_issue = birthday_issue(birthday) if (full_name or birthday) else ""
-                    if dob_issue:
-                        st.markdown(
-                            f"<div style='background:#7f1d1d;color:#fecaca;padding:6px 12px;"
-                            f"border-radius:6px;margin:0.4rem 0 0;font-weight:600'>"
-                            f"⚠️ {display_name} — birthday needs checking: {dob_issue} "
-                            f"Click ✏️ to fix.</div>", unsafe_allow_html=True)
-
-                    # Check if this order has notes (only check on first item)
-                    has_notes = False
-                    if item_idx == 0:
-                        has_notes = bool(st.session_state.order_notes.get(order['name'], "").strip())
-                    
-                    # Apply background color if notes exist
-                    if has_notes and item_idx == 0:
-                        st.markdown(
-                            f"<div style='background-color: #1F2937; padding: 0.8rem; border-radius: 6px; margin: 0.3rem 0;'>",
-                            unsafe_allow_html=True
-                        )
-                    
-                    col1, col2, col3, col4, col5, col6 = st.columns([0.8, 2, 1.5, 1.5, 0.7, 2])
-                    
-                    with col1:
-                        # Show order number (add suffix if multiple items)
-                        display_name = order['name']
-                        if line_item_count > 1:
-                            display_name = f"{order['name']} ({item_idx + 1}/{line_item_count})"
-                        
-                        # Checkbox - only the first item of each order can be selected
-                        if item_idx == 0:
-                            is_checked = order['name'] in st.session_state.selected_orders
-                            
-                            if st.checkbox(
-                                display_name,
-                                value=is_checked,
-                                key=f"cb_{item_key}_{is_checked}"
-                            ):
-                                if order['name'] not in st.session_state.selected_orders:
-                                    st.session_state.selected_orders.append(order['name'])
-                            else:
-                                if order['name'] in st.session_state.selected_orders:
-                                    st.session_state.selected_orders.remove(order['name'])
-                        else:
-                            # For subsequent items, just show the label
-                            st.write(display_name)
-                    
-                    with col2:
-                        if is_editing:
-                            # Edit mode - show input field with current value
-                            new_name = st.text_input(
-                                "Full Name",
-                                value=full_name,
-                                key=f"edit_name_{item_key}",
-                                placeholder="Enter full name",
-                                label_visibility="collapsed"
-                            )
-                        else:
-                            # Display mode - show value or "No data"
-                            if full_name:
-                                st.write(f"**{full_name}**")
-                            else:
-                                st.write("_No data_")
-                    
-                    with col3:
-                        if is_editing:
-                            # Edit mode - show input field with current value
-                            new_birthday = st.text_input(
-                                "Birthday",
-                                value=birthday,
-                                placeholder="DD/MM/YYYY",
-                                key=f"edit_birthday_{item_key}",
-                                label_visibility="collapsed"
-                            )
-                        else:
-                            # Display mode - show value (red if it needs checking)
-                            if birthday and dob_issue:
-                                st.markdown(f"<span style='color:#f87171;font-weight:600'>🎂 {birthday} ⚠️</span>",
-                                            unsafe_allow_html=True)
-                            elif birthday:
-                                st.write(f"🎂 {birthday}")
-                            elif dob_issue:
-                                st.markdown("<span style='color:#f87171;font-weight:600'>— no birthday ⚠️</span>",
-                                            unsafe_allow_html=True)
-                            else:
-                                st.write("—")
-                    
-                    with col4:
-                        # Only show date for first item of each order
-                        if item_idx == 0:
-                            order_date = datetime.fromisoformat(order['created_at'].replace('Z', '+00:00'))
-                            st.write(f"📅 {order_date.strftime('%b %d, %Y')}")
-                        else:
-                            st.write("")  # Empty for subsequent items
-                    
-                    with col5:
-                        # Show edit/save button for each line item
-                        if not is_editing:
-                            if st.button("✏️", key=f"btn_edit_{item_key}", use_container_width=True, help="Edit this item"):
-                                st.session_state[edit_key] = True
-                                st.rerun()
-                        else:
-                            # Show save/cancel buttons when editing
-                            if st.button("💾", key=f"btn_save_{item_key}", use_container_width=True, help="Save changes"):
-                                # Get the new values
-                                name_input_key = f"edit_name_{item_key}"
-                                birthday_input_key = f"edit_birthday_{item_key}"
-                                
-                                # Initialize order_edits if needed
-                                if 'order_edits' not in st.session_state:
-                                    st.session_state.order_edits = {}
-                                
-                                # Save the edits with item-specific key
-                                st.session_state.order_edits[item_key] = {
-                                    'full_name': st.session_state.get(name_input_key, ""),
-                                    'birthday': st.session_state.get(birthday_input_key, "")
-                                }
-                                
-                                # Exit edit mode
-                                st.session_state[edit_key] = False
-                                st.rerun()
-                    
-                    with col6:
-                        # Internal notes - only for first item of each order
-                        if item_idx == 0:
-                            note_value = st.session_state.order_notes.get(order['name'], "")
-                            note = st.text_input(
-                                "Internal Notes",
-                                value=note_value,
-                                key=f"note_{order['name']}",
-                                placeholder="Notes (won't be processed)",
-                                label_visibility="collapsed",
-                                help="Internal notes - only visible in dashboard, never sent to CSV or processing"
-                            )
-                            # Save note to session state AND to file
-                            if note != note_value:
-                                st.session_state.order_notes[order['name']] = note
-                                # Save to persistent file
-                                try:
-                                    with open('order_notes.json', 'w') as f:
-                                        json.dump(st.session_state.order_notes, f)
-                                except:
-                                    pass  # Silently fail if can't write
-                    
-                    # Close the background div if it was opened
-                    if has_notes and item_idx == 0:
-                        st.markdown("</div>", unsafe_allow_html=True)
-                    
-                    # Add a subtle separator between line items from the same order
-                    if item_idx < line_item_count - 1:
-                        st.markdown("<div style='border-bottom: 1px dashed #333; margin: 0.3rem 0;'></div>", unsafe_allow_html=True)
+                    render_order_item_row(order, item_idx, line_item_count)
                 
                 # Add a stronger separator between different orders
                 if idx < len(filtered) - 1:
