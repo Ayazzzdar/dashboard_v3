@@ -1,0 +1,8 @@
+[server]
+# Serves files placed in ./static at the URL path app/static/...
+# The generated pack zips are written there so the browser downloads them
+# straight off disk. Passing a 60 MB zip through st.download_button instead
+# makes Streamlit hold the whole file in memory for the session (measured:
+# ~62 MB of RSS retained per part served), which is what made large batches
+# stall part-way through downloading.
+enableStaticServing = true

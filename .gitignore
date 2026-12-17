@@ -10,3 +10,9 @@ venv/
 
 # Dashboard runtime state (batch resume cache)
 processed_cache.json
+
+# Generated pack zips served to the browser. The folder itself must
+# exist in the repo (Streamlit only mounts static/ if it is present
+# at startup), so keep it and ignore only its contents.
+static/*
+!static/.gitkeep
